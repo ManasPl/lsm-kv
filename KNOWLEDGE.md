@@ -42,7 +42,15 @@ The memtable lives in memory and is lost in a crash. So every write is first app
 | `group` (default) | After an `fsync` that includes it, shared with other writers | Process crash and power loss |
 | `never` | After `write()` | Process crash only: the OS still has the bytes |
 
-**Group commit.** With `always`, 100 clients writing at once need 100 `fsync`s, one after another. With group commit, writers append their records and then wait. The first one to arrive becomes the **leader**: it calls `fsync` once, covering every byte written so far, and wakes all the writers whose records that covered. Writes that arrive during the `fsync` are covered by the next leader's call. No timer is involved: the batch is simply everything that queued up while the previous `fsync` was running. PostgreSQL and LevelDB do the same thing.
+**Group commit.** With `always`, 100 clients writing at once need 100 `fsync`s, one after another. With group commit, writers add their records to an in-memory **log buffer** and then wait:
+
+1. The first one to arrive becomes the **leader**.
+2. It takes everything in the buffer, writes it to the file with one `write()`, and calls `fsync` once.
+3. It wakes every writer whose records that covered.
+
+Writes that arrive during the `fsync` go into the buffer and are covered by the next leader. No timer is involved: the batch is simply everything that queued up while the previous `fsync` was running. PostgreSQL (its WAL buffers) and LevelDB do the same thing. Measured here: 1 client gets 268 durable writes/s, and 200 clients get 26,455/s, with about 99 writes per `fsync`.
+
+**`fsync` on macOS.** On Linux, `fsync()` makes the drive write its cache to stable storage. On macOS it doesn't, and only `fcntl(F_FULLFSYNC)` does. This store uses `F_FULLFSYNC` where it exists, as SQLite and PostgreSQL do on Macs. On this machine, plain `fsync` takes about 20 µs and `F_FULLFSYNC` about 3.8 ms: that difference is the real price of durability.
 
 ---
 
@@ -123,7 +131,7 @@ Without compaction, SSTables pile up: every read checks more files, and old valu
 
 **Size-tiered compaction** (Cassandra's default; this project uses it):
 
-- Group SSTables by size, so that tables within 50% of a group's average size join that group.
+- Look for a run of tables that are **adjacent in age**, each within 50% of the run's average size. They must be adjacent because "newest wins" comes from table order (section 11, lesson 5).
 - When a group has 4 tables, merge them into 1 with a k-way merge, keeping only the newest version of each key.
 - Freshly flushed tables are all about 4 MB, so they merge into one ~16 MB table. Four of those merge into ~64 MB, and so on.
 
@@ -165,6 +173,12 @@ The server speaks a subset of **RESP**, the Redis protocol, so standard Redis to
 - Replies are: `+OK` for a simple string, `$5\r\nhello` for a bulk string, `$-1` for null, `:1` for an integer, and `-ERR ...` for an error.
 - **Pipelining:** a client may send many commands before reading any reply. The server answers in order, and the replies to one batch of reads are sent with one socket write.
 
+**How the server runs commands.** Everything runs on one asyncio event loop: parsing, executing and replying. That's fast because a write is only an append to the log buffer and the memtable, and a read usually finds its block in the operating system's page cache. Writes still need to be durable before they're acknowledged. So the connection hands its writes' positions in the log to a single **durability thread** and awaits. That thread waits for one group commit covering every connection's pending writes, then wakes all those connections at once.
+
+The trade-offs:
+- Anything that blocks pauses every connection: a cold disk read, a write stall, or `fsync=always`, which syncs every write by definition.
+- A `GET` can see another client's write before that write is durable. The writer itself isn't told "OK" until it is.
+
 Commands: `PING`, `GET`, `SET`, `DEL`, `RANGE start end [LIMIT n]` and `STATS`. Redis's own `SCAN` is cursor-based over an unordered keyspace. Sorted range scans are something an LSM tree can do that Redis's `SCAN` can't, so they get their own command name instead of changing what `SCAN` means.
 
 ---
@@ -177,7 +191,21 @@ Commands: `PING`, `GET`, `SET`, `DEL`, `RANGE start end [LIMIT n]` and `STATS`. 
 
 ---
 
-## 11. Glossary
+## 11. What building it taught
+
+1. **On macOS, `fsync` doesn't make data durable.** See section 2. If I'd only tested on a Mac with plain `fsync`, the "durable" mode would have been fast and wrong.
+2. **A `write()` blocks while `F_FULLFSYNC` runs on the same file.** At first, writers appended directly to the log file, while holding the store's lock. Group commit then averaged only **2.7 writes per sync**, even with 100 clients.
+   - Measuring each part separately found the cause: a 139-byte `write()` took **3.3 ms** while another thread was syncing the same file. With plain `fsync` it took 7 µs.
+   - So every writer was stuck in the kernel behind each sync, and almost nothing could join the next batch.
+   - The fix is the in-memory log buffer described in section 2. With 128 threads, batches went from about 4 writes to **63 per sync**.
+3. **Handing every request to a thread pool capped the server.** With no `fsync` at all, the server topped out around **11,000 writes/s** with 50 clients. Running commands on the event loop, with one durability thread (section 9), raised that to **78,555/s**. Durable group-commit writes went from about 700/s to **6,425/s** with 50 clients.
+4. **asyncio's `Server.wait_closed()` waits for every client connection** (Python 3.12). One idle client kept the server from shutting down on SIGTERM. The server now closes open connections itself, and there's a test for it.
+5. **Only adjacent tables can be merged.** Entries carry no sequence numbers, so "newest wins" comes entirely from the order of the tables. Merging a newer table with an older one while skipping a table between them would let old values beat newer ones. Size-tiered compaction here therefore picks runs of tables that are adjacent in age. Cassandra can merge any tables of similar size because every cell carries a timestamp.
+6. **"No acknowledged write lost" needs a precise test.** Each client remembers only the highest write the server acknowledged. Writes in flight at the kill may or may not survive, and both outcomes are correct. Across 90 SIGKILLs (30 per `fsync` mode), 1,168,678 acknowledged writes were checked after restarts, and none was missing. `never` survives these kills too, because a killed process's data is still in the OS page cache. Only a power failure would show the difference, and a test can't cause one.
+
+---
+
+## 12. Glossary
 
 | Term | Meaning |
 | --- | --- |
@@ -194,11 +222,13 @@ Commands: `PING`, `GET`, `SET`, `DEL`, `RANGE start end [LIMIT n]` and `STATS`. 
 | Compaction | Merging SSTables into fewer, larger ones |
 | Write / read / space amplification | Extra writes, extra lookups and extra disk caused by the design |
 | Manifest | The file listing which SSTables are live |
+| Log buffer | Records waiting in memory for the next group commit's single write and sync |
+| F_FULLFSYNC | The macOS call that really makes a file durable (plain fsync doesn't) |
 | RESP | The Redis serialization protocol |
 
 ---
 
-## 12. Interview questions to practise
+## 13. Interview questions to practise
 
 1. Why are writes fast in an LSM tree and slower in a B-tree?
 2. What exactly does `fsync` guarantee that `write` doesn't? What is group commit?
@@ -210,3 +240,5 @@ Commands: `PING`, `GET`, `SET`, `DEL`, `RANGE start end [LIMIT n]` and `STATS`. 
 8. Compare size-tiered and leveled compaction using the three amplifications.
 9. How do you swap a set of files atomically so a crash never leaves a mix?
 10. How would you test that a storage engine never loses an acknowledged write?
+11. Group commit isn't batching, even with many writers. What would you measure, and in what order?
+12. Why can't size-tiered compaction here merge any 4 tables of similar size, the way Cassandra can?
